@@ -3919,9 +3919,11 @@ def _response_format_requests_strict(response_format) -> bool:
 
     A ``json_schema`` response_format with ``strict: true`` signals that the
     caller expects schema-conformant output, not best-effort.  When
-    grammar-constrained decoding is unavailable the request still falls back to
-    prompt injection, but the downgrade is logged at a level that names the
-    unhonored ``strict`` intent so it is not silent (issue #1241).
+    grammar-constrained decoding is unavailable such a request is rejected
+    rather than degraded (see
+    :func:`_reject_unenforceable_strict_response_format`), so this predicate
+    also selects the wording of the log line and ``Warning`` header used for
+    the requests that do still degrade (issue #1241).
     """
     if response_format is None:
         return False
@@ -3974,10 +3976,13 @@ def _compile_grammar_for_request(
 
     Returns a compiled grammar object or ``None``.  ``structured_outputs``
     raises :class:`HTTPException` when grammar is unavailable or fails to
-    compile.  A ``response_format`` degrades to ``None`` so the caller can fall
-    back to prompt injection; the downgrade is logged (and named as an
-    unhonored strict request when ``strict: true`` was set) rather than being
-    silent (#1241).
+    compile.  A ``json_schema`` ``response_format`` carrying ``strict: true``
+    raises :class:`InvalidRequestError` for the same two failures, because a
+    strict schema that cannot be enforced must fail rather than degrade (see
+    :func:`_reject_unenforceable_strict_response_format`).  Every other
+    ``response_format`` degrades to ``None`` so the caller can fall back to
+    prompt injection; the downgrade is logged (#1241) and surfaced to the
+    client as a ``Warning`` response header rather than being silent.
     """
     compiler = getattr(engine, "grammar_compiler", None)
 
@@ -4011,6 +4016,7 @@ def _compile_grammar_for_request(
                 )
             raise HTTPException(status_code=400, detail=detail)
         if response_format is not None:
+            _reject_unenforceable_strict_response_format(response_format)
             _warn_response_format_not_enforced(response_format)
         return None
 
@@ -4029,8 +4035,78 @@ def _compile_grammar_for_request(
                 status_code=400,
                 detail=f"Grammar compilation error: {e}",
             )
+        _reject_unenforceable_strict_response_format(response_format, error=e)
         _warn_response_format_not_enforced(response_format, error=e)
     return None
+
+
+def _grammar_unavailable_remedy() -> str:
+    """Return the install-specific remedy for missing grammar support.
+
+    Phrased as a clause so it can be embedded in a request-rejection message,
+    unlike the standalone sentences the ``structured_outputs`` path builds.
+    """
+    from omlx.utils.install import get_install_method
+
+    method = get_install_method()
+    if method == "homebrew":
+        return "reinstall with: brew reinstall omlx --with-grammar"
+    if method == "dmg":
+        # The DMG bundles xgrammar against a torch stub, so there is nothing
+        # for the user to install: reaching this branch means the bundled
+        # load failed and only a bug report can move it forward.
+        return "xgrammar failed to load in this build, please report this issue"
+    return "install with: pip install 'omlx[grammar]'"
+
+
+def _reject_unenforceable_strict_response_format(response_format, error=None) -> None:
+    """Reject a ``strict: true`` json_schema that cannot be grammar-enforced.
+
+    A no-op for every other ``response_format``.
+
+    ``strict: true`` is the caller's statement that best-effort JSON is not
+    acceptable, so honouring it partially is worse than refusing: the response
+    comes back ``200 OK`` and looks schema-conformant while nothing enforced
+    the schema.  This mirrors OpenAI, where a strict schema the server cannot
+    honour is a request error rather than a silent downgrade (#1241).
+
+    Non-strict ``response_format`` requests are untouched — they keep degrading
+    to prompt injection with a ``Warning`` header — and so is every request on
+    a server where xgrammar is installed, since this is only reached once
+    compilation is known to be impossible.
+
+    Args:
+        response_format: The request's OpenAI ``response_format``.
+        error: The compilation failure, when the grammar compiler exists but
+            rejected the schema.  ``None`` means no compiler is available.
+
+    Raises:
+        InvalidRequestError: When ``response_format`` requests strict
+            json_schema output, mapped to an OpenAI-shaped HTTP 400 with
+            ``param: response_format`` by the app exception handler.
+    """
+    if not _response_format_requests_strict(response_format):
+        return
+    if error is None:
+        detail = (
+            "response_format json_schema with strict=true requires "
+            "grammar-constrained decoding, which is unavailable on this "
+            f"server ({_grammar_unavailable_remedy()})."
+        )
+    else:
+        detail = (
+            "response_format json_schema with strict=true could not be "
+            f"compiled into a grammar: {error}."
+        )
+    logger.warning(
+        "%s Rejecting the request instead of degrading to prompt injection.",
+        detail,
+    )
+    raise InvalidRequestError(
+        f"{detail} Retry with strict=false to accept best-effort "
+        "prompt-injected JSON, which is NOT schema-enforced.",
+        field="response_format",
+    )
 
 
 def _warn_response_format_not_enforced(response_format, error=None):
@@ -4040,7 +4116,9 @@ def _warn_response_format_not_enforced(response_format, error=None):
     (no compiler available, or a compilation error) degraded to best-effort
     prompt injection silently, giving the client no signal that the schema was
     not enforced (#1241).  A ``strict: true`` request gets a message that names
-    the unhonored strict intent.
+    the unhonored strict intent; on the two paths in
+    :func:`_compile_grammar_for_request` such a request is now rejected before
+    it can degrade, so that wording only remains for any other caller.
     """
     reason = f" ({error})" if error is not None else ""
     if _response_format_requests_strict(response_format):

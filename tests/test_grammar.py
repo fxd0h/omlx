@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 
 from omlx.api.openai_models import StructuredOutputOptions
+from omlx.exceptions import InvalidRequestError
 
 try:
     import xgrammar  # noqa: F401
@@ -606,14 +607,63 @@ class TestCompileGrammarForRequest:
             },
         }
 
-    def test_strict_response_format_no_compiler_degrades_not_raises(self):
-        """strict:true response_format degrades to None (warn) rather than 400.
+    def test_strict_response_format_no_compiler_raises(self):
+        """strict:true with no compiler is rejected, not silently degraded.
 
-        Reporter on #1241 listed explicit rejection as acceptable, but to avoid
-        a breaking behavior change we warn-and-fall-back instead of rejecting.
+        A degrade returns 200 with unenforced JSON, which is exactly what
+        strict:true says is unacceptable; OpenAI fails the request instead.
         """
         engine = _make_engine(grammar_compiler=None)
-        assert self._call(engine, response_format=self._strict_rf(True)) is None
+        with pytest.raises(InvalidRequestError) as exc_info:
+            self._call(engine, response_format=self._strict_rf(True))
+        assert exc_info.value.field == "response_format"
+        assert "strict=true" in str(exc_info.value)
+        # The message has to say how to proceed: install grammar support, or
+        # opt in to best-effort output explicitly.
+        assert "strict=false" in str(exc_info.value)
+
+    def test_strict_rejection_names_the_install_remedy(self):
+        """The 400 tells the operator how to get grammar support back."""
+        engine = _make_engine(grammar_compiler=None)
+        with patch("omlx.utils.install.get_install_method", return_value="pip"):
+            with pytest.raises(InvalidRequestError) as exc_info:
+                self._call(engine, response_format=self._strict_rf(True))
+        assert "omlx[grammar]" in str(exc_info.value)
+
+    def test_strict_response_format_without_schema_does_not_raise(self):
+        """strict:true but no schema builds no grammar, so nothing is unhonored.
+
+        _build_format_element maps it to None before the compiler is consulted;
+        rejecting it would 400 a request that never asked for enforcement.
+        """
+        engine = _make_engine(grammar_compiler=None)
+        assert self._call(engine, response_format={
+            "type": "json_schema",
+            "json_schema": {"name": "t", "strict": True},
+        }) is None
+
+    def test_strict_response_format_compiles_normally_when_available(self):
+        """With a compiler present, strict:true is just a normal compile.
+
+        The rejection must be invisible on a server that has xgrammar.
+        """
+        compiler = MagicMock()
+        compiler.compile_json_schema.return_value = "compiled_strict"
+        engine = _make_engine(grammar_compiler=compiler)
+        assert self._call(
+            engine, response_format=self._strict_rf(True)
+        ) == "compiled_strict"
+
+    def test_strict_structured_outputs_path_is_unchanged(self):
+        """structured_outputs keeps its own HTTPException, not the new error."""
+        from fastapi import HTTPException
+        engine = _make_engine(grammar_compiler=None)
+        with pytest.raises(HTTPException):
+            self._call(
+                engine,
+                structured_outputs={"json": {"type": "object"}},
+                response_format=self._strict_rf(True),
+            )
 
     def test_returns_none_when_no_compiler_and_nonstrict_response_format(self):
         """strict:false response_format also degrades gracefully to None."""
@@ -629,16 +679,153 @@ class TestCompileGrammarForRequest:
         })
         assert result is None
 
-    def test_compilation_error_strict_response_format_degrades_not_raises(self):
-        """A compile failure under strict:true degrades to None, not 400.
+    def test_compilation_error_strict_response_format_raises(self):
+        """A compile failure under strict:true is rejected too.
 
-        Mirrors the no-compiler path: response_format never hard-fails, even
-        when strict was requested (structured_outputs is the one that 400s).
+        Mirrors the no-compiler path: the schema is equally unenforceable
+        whether xgrammar is missing or refuses to compile it, so strict fails
+        either way and the message names the compiler error.
         """
         compiler = MagicMock()
         compiler.compile_json_schema.side_effect = RuntimeError("bad schema")
         engine = _make_engine(grammar_compiler=compiler)
-        assert self._call(engine, response_format=self._strict_rf(True)) is None
+        with pytest.raises(InvalidRequestError) as exc_info:
+            self._call(engine, response_format=self._strict_rf(True))
+        assert exc_info.value.field == "response_format"
+        assert "bad schema" in str(exc_info.value)
+
+
+class TestRejectUnenforceableStrictResponseFormat:
+    """Tests for _reject_unenforceable_strict_response_format — the guard that
+    turns an unhonorable strict:true schema into a 400 instead of a 200 whose
+    JSON nothing enforced (#1241)."""
+
+    @staticmethod
+    def _call(response_format, error=None):
+        from omlx.server import _reject_unenforceable_strict_response_format
+        return _reject_unenforceable_strict_response_format(
+            response_format, error=error
+        )
+
+    @staticmethod
+    def _strict_rf(strict):
+        return {
+            "type": "json_schema",
+            "json_schema": {"name": "t", "strict": strict, "schema": {}},
+        }
+
+    def test_none_response_format_is_a_noop(self):
+        assert self._call(None) is None
+
+    def test_json_object_is_a_noop(self):
+        # json_object never promised schema conformance, so it keeps degrading.
+        assert self._call({"type": "json_object"}) is None
+
+    def test_non_strict_json_schema_is_a_noop(self):
+        assert self._call(self._strict_rf(False)) is None
+
+    def test_strict_absent_is_a_noop(self):
+        assert self._call({
+            "type": "json_schema",
+            "json_schema": {"name": "t", "schema": {}},
+        }) is None
+
+    def test_strict_raises_invalid_request_error(self):
+        with pytest.raises(InvalidRequestError) as exc_info:
+            self._call(self._strict_rf(True))
+        assert exc_info.value.field == "response_format"
+
+    def test_strict_pydantic_model_raises(self):
+        from omlx.api.openai_models import ResponseFormat, ResponseFormatJsonSchema
+        rf = ResponseFormat(
+            type="json_schema",
+            json_schema=ResponseFormatJsonSchema(name="t", strict=True, schema={}),
+        )
+        with pytest.raises(InvalidRequestError):
+            self._call(rf)
+
+    def test_compiler_error_is_quoted_in_the_message(self):
+        with pytest.raises(InvalidRequestError) as exc_info:
+            self._call(self._strict_rf(True), error=RuntimeError("unsupported regex"))
+        message = str(exc_info.value)
+        assert "unsupported regex" in message
+        # The install remedy is for a missing compiler, not a rejected schema.
+        assert "pip install" not in message
+
+    @pytest.mark.parametrize(
+        "method,expected",
+        [
+            ("pip", "pip install 'omlx[grammar]'"),
+            ("homebrew", "brew reinstall omlx --with-grammar"),
+            ("dmg", "please report this issue"),
+        ],
+    )
+    def test_remedy_follows_the_install_method(self, method, expected):
+        with patch("omlx.utils.install.get_install_method", return_value=method):
+            with pytest.raises(InvalidRequestError) as exc_info:
+                self._call(self._strict_rf(True))
+        assert expected in str(exc_info.value)
+
+
+class TestMissingXgrammarRejectsStrictSchema:
+    """The end-to-end reason this guard exists: with xgrammar absent, the
+    engine yields no compiler, and a strict:true request must fail loudly
+    instead of returning unenforced JSON with a 200 (#1241)."""
+
+    @staticmethod
+    def _engine_without_xgrammar():
+        """A BatchedEngine whose lazy compiler init hits a missing xgrammar."""
+        from omlx.engine.batched import BatchedEngine
+
+        engine = object.__new__(BatchedEngine)
+        engine._model_name = "test-model"
+        engine._model = None
+        engine._tokenizer = None
+        engine._grammar_compiler = None
+        engine._grammar_compiler_init_attempted = False
+        return engine
+
+    def test_import_error_leaves_no_compiler(self):
+        engine = self._engine_without_xgrammar()
+        with patch(
+            "omlx.api.grammar.create_grammar_compiler",
+            side_effect=ImportError("No module named 'xgrammar'"),
+        ):
+            assert engine.grammar_compiler is None
+
+    def test_strict_schema_is_rejected_when_xgrammar_is_missing(self):
+        from omlx.server import _compile_grammar_for_request
+
+        engine = self._engine_without_xgrammar()
+        with patch(
+            "omlx.api.grammar.create_grammar_compiler",
+            side_effect=ImportError("No module named 'xgrammar'"),
+        ):
+            with pytest.raises(InvalidRequestError):
+                _compile_grammar_for_request(
+                    engine,
+                    response_format={
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": "t",
+                            "strict": True,
+                            "schema": {"type": "object"},
+                        },
+                    },
+                )
+
+    def test_non_strict_schema_still_degrades_when_xgrammar_is_missing(self):
+        from omlx.server import _compile_grammar_for_request
+
+        engine = self._engine_without_xgrammar()
+        with patch(
+            "omlx.api.grammar.create_grammar_compiler",
+            side_effect=ImportError("No module named 'xgrammar'"),
+        ):
+            assert _compile_grammar_for_request(
+                engine,
+                response_format={"type": "json_object"},
+            ) is None
 
 
 class TestResponseFormatRequestsStrict:
