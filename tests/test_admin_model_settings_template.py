@@ -131,3 +131,14 @@ def test_model_settings_feature_i18n_keys_exist_in_every_locale():
         translations = json.loads(locale_path.read_text())
         missing_keys = keys - translations.keys()
         assert not missing_keys, f"{locale_path.name} is missing {sorted(missing_keys)}"
+
+
+def test_moe_expert_offload_toggle_present_and_unmutexed():
+    """The offload toggle binds both fields and is never disabled by other
+    features — apply_moe_expert_offload degrades gracefully per layer, so
+    there is no UI mutex."""
+    html = _model_settings_template()
+    section = _section(html, "<!-- MoE Expert Offload -->", "<!-- IndexCache")
+    assert "modelSettings.moe_expert_offload_enabled" in section
+    assert "modelSettings.moe_expert_offload_resident_fraction" in section
+    assert ":disabled" not in section
