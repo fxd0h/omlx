@@ -1171,9 +1171,6 @@ class EnginePool:
                     )
 
             admission_kind = "local shard" if deployment is not None else "model"
-                    ),
-                )
-
             ceiling = self._current_ceiling()
             best_effort = False
             if ceiling <= 0:
